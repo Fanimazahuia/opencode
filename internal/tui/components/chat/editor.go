@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -16,6 +17,7 @@ import (
 	"github.com/opencode-ai/opencode/internal/logging"
 	"github.com/opencode-ai/opencode/internal/message"
 	"github.com/opencode-ai/opencode/internal/session"
+	"github.com/opencode-ai/opencode/internal/tui/clipboard"
 	"github.com/opencode-ai/opencode/internal/tui/components/dialog"
 	"github.com/opencode-ai/opencode/internal/tui/layout"
 	"github.com/opencode-ai/opencode/internal/tui/styles"
@@ -59,6 +61,11 @@ var editorMaps = EditorKeyMaps{
 		key.WithHelp("ctrl+e", "open editor"),
 	),
 }
+
+var pasteImageKey = key.NewBinding(
+	key.WithKeys("ctrl+v"),
+	key.WithHelp("ctrl+v", "paste image from clipboard"),
+)
 
 var DeleteKeyMaps = DeleteAttachmentKeyMaps{
 	AttachmentDeleteMode: key.NewBinding(
@@ -140,6 +147,44 @@ func (m *editorCmp) send() tea.Cmd {
 	)
 }
 
+const maxImageSize = 5 * 1024 * 1024 // 5MB
+
+func (m *editorCmp) pasteImageFromClipboard() tea.Cmd {
+	// Check if we can add more attachments
+	if len(m.attachments) >= maxAttachments {
+		return util.ReportWarn(fmt.Sprintf("Cannot add more than %d attachments", maxAttachments))
+	}
+
+	// Try to read image from clipboard
+	imageData := clipboard.ReadImage()
+	if imageData == nil {
+		// No image in clipboard, return nil to let normal text paste happen
+		return nil
+	}
+
+	// Check size limit
+	if len(imageData) > maxImageSize {
+		return util.ReportError(fmt.Errorf("image too large (max %dMB)", maxImageSize/(1024*1024)))
+	}
+
+	// Save to temp file
+	tmpPath, err := clipboard.SaveImageToTemp(imageData)
+	if err != nil {
+		return util.ReportError(err)
+	}
+
+	// Create attachment
+	mimeType := clipboard.DetectMimeType(imageData)
+	attachment := message.Attachment{
+		FilePath: tmpPath,
+		FileName: filepath.Base(tmpPath),
+		MimeType: mimeType,
+		Content:  imageData,
+	}
+
+	return util.CmdHandler(dialog.AttachmentAddedMsg{Attachment: attachment})
+}
+
 func (m *editorCmp) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
@@ -188,11 +233,18 @@ func (m *editorCmp) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			key.Matches(msg, messageKeys.HalfPageUp) || key.Matches(msg, messageKeys.HalfPageDown) {
 			return m, nil
 		}
-		if key.Matches(msg, editorMaps.OpenEditor) {
+if key.Matches(msg, editorMaps.OpenEditor) {
 			if m.app.CoderAgent.IsSessionBusy(m.session.ID) {
 				return m, util.ReportWarn("Agent is working, please wait...")
 			}
 			return m, m.openEditor()
+		}
+		// Handle Ctrl+V for clipboard image paste
+		if key.Matches(msg, pasteImageKey) {
+			if cmd := m.pasteImageFromClipboard(); cmd != nil {
+				return m, cmd
+			}
+			// No image in clipboard, let normal paste flow through to textarea
 		}
 		if key.Matches(msg, DeleteKeyMaps.Escape) {
 			m.deleteMode = false
